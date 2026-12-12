@@ -59,8 +59,8 @@ def main():
     index.add_argument("folder", type=Path, metavar="mapa")
     index.add_argument("--db", type=Path, default=DEFAULT_DATABASE, help="Putanja do baze indeksa.")
 
-    search = commands.add_parser("search", help="Pronađi dokumente koji sadrže riječ.")
-    search.add_argument("word", metavar="riječ")
+    search = commands.add_parser("search", help="Pronađi i rangiraj dokumente koji sadrže sve pojmove.")
+    search.add_argument("query", metavar="upit", help='Za više riječi upotrijebi navodnike, npr. "relacijska baza".')
     search.add_argument("--db", type=Path, default=DEFAULT_DATABASE, help="Putanja do baze indeksa.")
     search.add_argument("--type", type=str.lower, choices=FILE_TYPES, help="Format datoteke.")
 
@@ -93,7 +93,7 @@ def main():
                     print(f"Preskočeno dokumenata: {len(skipped)}")
             else:
                 extension = f".{args.type}" if args.type else None
-                print_results(search_index(database, args.word, extension))
+                print_results(search_index(database, args.query, extension))
         except ModuleNotFoundError:
             print("Nedostaju paketi. Pokreni: python -m pip install -r requirements.txt", file=sys.stderr)
             return 1
