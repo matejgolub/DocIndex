@@ -11,6 +11,7 @@ from readers import read_document
 
 
 WORD_PATTERN = re.compile(r"[^\W_]+")
+QUERY_PATTERN = re.compile(r'"([^"]*)"|([^"\s]+)|(")')
 CONTEXT_LENGTH = 55
 
 SCHEMA = """
@@ -33,6 +34,13 @@ CREATE TABLE IF NOT EXISTS docindex_postings (
     PRIMARY KEY (part_id, term)
 );
 CREATE INDEX IF NOT EXISTS docindex_postings_term ON docindex_postings(term);
+CREATE TABLE IF NOT EXISTS docindex_positions (
+    part_id INTEGER NOT NULL REFERENCES docindex_parts(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    term TEXT NOT NULL,
+    PRIMARY KEY (part_id, position)
+);
+CREATE INDEX IF NOT EXISTS docindex_positions_term ON docindex_positions(term);
 """
 
 
@@ -74,10 +82,15 @@ def build_index(database, documents):
                     "INSERT INTO docindex_parts (document_id, number, text) VALUES (?, ?, ?)",
                     (document_id, part.number, part.text),
                 ).lastrowid
-                frequencies = Counter(tokenize(part.text))
+                words = tokenize(part.text)
+                frequencies = Counter(words)
                 connection.executemany(
                     "INSERT INTO docindex_postings (part_id, term, frequency) VALUES (?, ?, ?)",
                     ((part_id, term, count) for term, count in frequencies.items()),
+                )
+                connection.executemany(
+                    "INSERT INTO docindex_positions (part_id, position, term) VALUES (?, ?, ?)",
+                    ((part_id, position, term) for position, term in enumerate(words)),
                 )
             indexed += 1
 
@@ -88,24 +101,109 @@ def build_index(database, documents):
     return indexed, skipped
 
 
-def make_snippet(text, terms):
+def parse_query(text_query):
+    groups = [[]]
+    pending_operator = False
+    for phrase, word, quote in QUERY_PATTERN.findall(text_query):
+        if quote:
+            raise ValueError("Navodnici u upitu nisu zatvoreni.")
+        if word in {"AND", "OR"}:
+            if not groups[-1] or pending_operator:
+                raise ValueError("Operator AND ili OR mora stajati između dva pojma.")
+            if word == "OR":
+                groups.append([])
+            pending_operator = True
+            continue
+
+        terms = tokenize(word or phrase)
+        if not terms:
+            if not word:
+                raise ValueError("Fraza mora sadržavati barem jednu riječ.")
+            continue
+        if word:
+            groups[-1].extend((term,) for term in terms)
+        else:
+            groups[-1].append(tuple(terms))
+        pending_operator = False
+
+    if pending_operator:
+        raise ValueError("Operator AND ili OR mora stajati između dva pojma.")
+    if not groups[0]:
+        raise ValueError("Upiši barem jednu riječ za pretragu.")
+    return groups
+
+
+def phrase_locations(connection, phrase):
+    placeholders = ", ".join("(?, ?)" for _ in phrase)
+    parameters = [value for pair in enumerate(phrase) for value in pair]
+    rows = connection.execute(
+        f"""
+        WITH phrase_terms(offset, term) AS (VALUES {placeholders})
+        SELECT positions.part_id, positions.position - phrase_terms.offset
+        FROM phrase_terms
+        JOIN docindex_positions AS positions ON positions.term = phrase_terms.term
+        GROUP BY positions.part_id, positions.position - phrase_terms.offset
+        HAVING COUNT(*) = ?
+        """,
+        [*parameters, len(phrase)],
+    )
+    locations = defaultdict(list)
+    for part_id, start in rows:
+        locations[part_id].append(start)
+    return locations
+
+
+def matching_clauses(parts, groups, phrases):
+    term_parts = defaultdict(set)
+    for part_id, (_, _, frequencies) in parts.items():
+        for term in frequencies:
+            term_parts[term].add(part_id)
+
+    matches = defaultdict(set)
+    for group in groups:
+        group_matches = []
+        for clause in group:
+            part_ids = term_parts[clause[0]]
+            if len(clause) > 1:
+                part_ids = part_ids.intersection(phrases[clause])
+            if not part_ids:
+                break
+            group_matches.append((clause, part_ids))
+        else:
+            for clause, part_ids in group_matches:
+                for part_id in part_ids:
+                    matches[part_id].add(clause)
+    return matches
+
+
+def make_snippet(text, terms, phrase_spans):
     text = " ".join(unicodedata.normalize("NFC", text).split())
-    matches = [
-        match for match in WORD_PATTERN.finditer(text)
-        if terms.intersection(tokenize(match.group()))
-    ]
+    folded = text.casefold()
+    words = list(WORD_PATTERN.finditer(folded))
+    spans = {match.span() for match in words if match.group() in terms}
+    for start, length in phrase_spans:
+        spans.add((words[start].start(), words[start + length - 1].end()))
+    if len(folded) != len(text):
+        offsets = [position for position, char in enumerate(text) for _ in char.casefold()]
+        spans = {(offsets[start], offsets[end - 1] + 1) for start, end in spans}
+    matches = []
+    for start, end in sorted(spans):
+        if matches and start < matches[-1][1]:
+            matches[-1] = (matches[-1][0], max(end, matches[-1][1]))
+        else:
+            matches.append((start, end))
     if not matches:
         return text[:CONTEXT_LENGTH]
 
-    start = max(0, matches[0].start() - CONTEXT_LENGTH)
-    end = min(len(text), matches[0].end() + CONTEXT_LENGTH)
+    start = max(0, matches[0][0] - CONTEXT_LENGTH)
+    end = min(len(text), matches[0][1] + CONTEXT_LENGTH)
     pieces = ["…" if start else ""]
     cursor = start
-    for match in matches:
-        if match.end() > end:
+    for match_start, match_end in matches:
+        if match_end > end:
             break
-        pieces.extend((text[cursor:match.start()], f"[{match.group()}]"))
-        cursor = match.end()
+        pieces.extend((text[cursor:match_start], f"[{text[match_start:match_end]}]"))
+        cursor = match_end
     pieces.append(text[cursor:end])
     if end < len(text):
         pieces.append("…")
@@ -131,9 +229,10 @@ def inverse_document_frequencies(connection, terms, placeholders):
 
 
 def search_index(database, text_query, extension=None):
-    terms = tuple(dict.fromkeys(tokenize(text_query)))
-    if not terms:
-        raise ValueError("Upiši barem jednu riječ za pretragu.")
+    groups = parse_query(text_query)
+    clauses = {clause for group in groups for clause in group}
+    terms = sorted({term for clause in clauses for term in clause})
+    phrase_queries = {clause for clause in clauses if len(clause) > 1}
     if not database.is_file():
         raise ValueError("Indeks ne postoji. Prvo pokreni naredbu index.")
 
@@ -145,15 +244,9 @@ def search_index(database, text_query, extension=None):
             JOIN docindex_parts AS parts ON parts.id = postings.part_id
             WHERE postings.term IN ({placeholders})
         ),
-        matching_documents AS (
-            SELECT document_id
-            FROM matches
-            GROUP BY document_id
-            HAVING COUNT(DISTINCT term) = ?
-        ),
         document_lengths AS (
             SELECT parts.document_id, SUM(postings.frequency) AS word_count
-            FROM matching_documents
+            FROM (SELECT DISTINCT document_id FROM matches)
             JOIN docindex_parts AS parts USING (document_id)
             JOIN docindex_postings AS postings ON postings.part_id = parts.id
             GROUP BY parts.document_id
@@ -165,30 +258,53 @@ def search_index(database, text_query, extension=None):
         JOIN docindex_parts AS parts ON parts.id = matches.part_id
         JOIN docindex_documents AS documents ON documents.id = parts.document_id
     """
-    parameters = [*terms, len(terms)]
+    parameters = list(terms)
     if extension is not None:
         query += " WHERE lower(substr(documents.path, ?)) = ?"
         parameters.extend((-len(extension), extension))
     query += " ORDER BY documents.path, parts.number, parts.id, matches.term"
 
     uri = database.resolve().as_uri() + "?mode=ro"
-    scores = defaultdict(float)
-    parts = {}
+    documents = defaultdict(dict)
+    lengths = {}
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("BEGIN")
+        if phrase_queries and not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'docindex_positions'"
+        ).fetchone():
+            raise ValueError("Za pretragu fraza prvo ponovno pokreni naredbu index.")
+        phrases = {clause: phrase_locations(connection, clause) for clause in phrase_queries}
         weights = inverse_document_frequencies(connection, terms, placeholders)
-        if len(weights) < len(terms):
-            return []
         for path, part_id, number, text, term, frequency, word_count in connection.execute(query, parameters):
-            scores[path] += frequency / word_count * weights[term]
+            parts = documents[path]
             if part_id not in parts:
-                parts[part_id] = (path, number, text)
+                parts[part_id] = (number, text, {})
+            parts[part_id][2][term] = frequency
+            lengths[path] = word_count
 
-    query_terms = set(terms)
-    ranked_parts = sorted(parts.values(), key=lambda part: (
-        -scores[part[0]], part[0], part[1] or 0
-    ))
+    ranked_results = []
+    for path, parts in documents.items():
+        matches = matching_clauses(parts, groups, phrases)
+        score = 0.0
+        results = []
+        for part_id in sorted(matches):
+            matched = matches[part_id]
+            number, text, frequencies = parts[part_id]
+            scored_terms = {term for clause in matched for term in clause}
+            score += sum(frequencies[term] * weights[term] for term in sorted(scored_terms))
+            highlighted_terms = {clause[0] for clause in matched if len(clause) == 1}
+            phrase_spans = [
+                (start, len(clause))
+                for clause in matched if len(clause) > 1
+                for start in phrases[clause][part_id]
+            ]
+            results.append(SearchResult(Path(path), number, make_snippet(text, highlighted_terms, phrase_spans)))
+        if results:
+            ranked_results.append((score / lengths[path], path, results))
+
+    ranked_results.sort(key=lambda result: (-result[0], result[1]))
     return [
-        SearchResult(Path(path), number, make_snippet(text, query_terms))
-        for path, number, text in ranked_parts
+        hit
+        for _, _, results in ranked_results
+        for hit in sorted(results, key=lambda result: result.number or 0)
     ]

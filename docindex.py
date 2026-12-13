@@ -59,8 +59,8 @@ def main():
     index.add_argument("folder", type=Path, metavar="mapa")
     index.add_argument("--db", type=Path, default=DEFAULT_DATABASE, help="Putanja do baze indeksa.")
 
-    search = commands.add_parser("search", help="Pronađi i rangiraj dokumente koji sadrže sve pojmove.")
-    search.add_argument("query", metavar="upit", help='Za više riječi upotrijebi navodnike, npr. "relacijska baza".')
+    search = commands.add_parser("search", help="Pretraži riječi, fraze i upite s AND i OR.")
+    search.add_argument("query", metavar="upit", help='Više riječi znači AND. Frazu stavi u dvostruke navodnike unutar upita.')
     search.add_argument("--db", type=Path, default=DEFAULT_DATABASE, help="Putanja do baze indeksa.")
     search.add_argument("--type", type=str.lower, choices=FILE_TYPES, help="Format datoteke.")
 
