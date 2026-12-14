@@ -93,7 +93,11 @@ def main():
                     print(f"Preskočeno dokumenata: {len(skipped)}")
             else:
                 extension = f".{args.type}" if args.type else None
-                print_results(search_index(database, args.query, extension))
+                results, corrections = search_index(database, args.query, extension)
+                if results and corrections:
+                    replacement = ", ".join(f"{term} → {word}" for term, word in corrections.items())
+                    print(f"Zamjene u upitu: {replacement}")
+                print_results(results)
         except ModuleNotFoundError:
             print("Nedostaju paketi. Pokreni: python -m pip install -r requirements.txt", file=sys.stderr)
             return 1

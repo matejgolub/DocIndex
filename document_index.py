@@ -7,6 +7,7 @@ import re
 import sqlite3
 import unicodedata
 
+from query_fallback import find_corrections
 from readers import read_document
 
 
@@ -121,9 +122,9 @@ def parse_query(text_query):
                 raise ValueError("Fraza mora sadržavati barem jednu riječ.")
             continue
         if word:
-            groups[-1].extend((term,) for term in terms)
+            groups[-1].extend(((term,), False) for term in terms)
         else:
-            groups[-1].append(tuple(terms))
+            groups[-1].append((tuple(terms), True))
         pending_operator = False
 
     if pending_operator:
@@ -228,14 +229,42 @@ def inverse_document_frequencies(connection, terms, placeholders):
     }
 
 
-def search_index(database, text_query, extension=None):
-    groups = parse_query(text_query)
-    clauses = {clause for group in groups for clause in group}
-    terms = sorted({term for clause in clauses for term in clause})
-    phrase_queries = {clause for clause in clauses if len(clause) > 1}
-    if not database.is_file():
-        raise ValueError("Indeks ne postoji. Prvo pokreni naredbu index.")
+def indexed_terms(connection, extension, terms=None):
+    query = "SELECT DISTINCT postings.term FROM docindex_postings AS postings"
+    conditions = []
+    parameters = []
+    if extension is not None:
+        query += """
+            JOIN docindex_parts AS parts ON parts.id = postings.part_id
+            JOIN docindex_documents AS documents ON documents.id = parts.document_id
+        """
+        conditions.append("lower(substr(documents.path, ?)) = ?")
+        parameters.extend((-len(extension), extension))
+    if terms is not None:
+        placeholders = ", ".join("?" for _ in terms)
+        conditions.append(f"postings.term IN ({placeholders})")
+        parameters.extend(sorted(terms))
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    return {term for (term,) in connection.execute(query, parameters)}
 
+
+def resolve_query(connection, groups, extension):
+    words = {clause[0] for group in groups for clause, quoted in group
+             if not quoted and clause[0].isalpha()}
+    corrections = {}
+    if words:
+        missing = words - indexed_terms(connection, extension, words)
+        if missing:
+            corrections = find_corrections(missing, indexed_terms(connection, extension))
+    return [
+        [clause if quoted else (corrections.get(clause[0], clause[0]),)
+         for clause, quoted in group]
+        for group in groups
+    ], corrections
+
+
+def search_rows(connection, terms, extension):
     placeholders = ", ".join("?" for _ in terms)
     query = f"""
         WITH matches AS (
@@ -262,20 +291,31 @@ def search_index(database, text_query, extension=None):
     if extension is not None:
         query += " WHERE lower(substr(documents.path, ?)) = ?"
         parameters.extend((-len(extension), extension))
-    query += " ORDER BY documents.path, parts.number, parts.id, matches.term"
+    return connection.execute(query, parameters)
+
+
+def search_index(database, text_query, extension=None):
+    parsed = parse_query(text_query)
+    if not database.is_file():
+        raise ValueError("Indeks ne postoji. Prvo pokreni naredbu index.")
 
     uri = database.resolve().as_uri() + "?mode=ro"
     documents = defaultdict(dict)
     lengths = {}
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("BEGIN")
+        groups, corrections = resolve_query(connection, parsed, extension)
+        clauses = {clause for group in groups for clause in group}
+        terms = sorted({term for clause in clauses for term in clause})
+        phrase_queries = {clause for clause in clauses if len(clause) > 1}
         if phrase_queries and not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'docindex_positions'"
         ).fetchone():
             raise ValueError("Za pretragu fraza prvo ponovno pokreni naredbu index.")
         phrases = {clause: phrase_locations(connection, clause) for clause in phrase_queries}
+        placeholders = ", ".join("?" for _ in terms)
         weights = inverse_document_frequencies(connection, terms, placeholders)
-        for path, part_id, number, text, term, frequency, word_count in connection.execute(query, parameters):
+        for path, part_id, number, text, term, frequency, word_count in search_rows(connection, terms, extension):
             parts = documents[path]
             if part_id not in parts:
                 parts[part_id] = (number, text, {})
@@ -303,8 +343,9 @@ def search_index(database, text_query, extension=None):
             ranked_results.append((score / lengths[path], path, results))
 
     ranked_results.sort(key=lambda result: (-result[0], result[1]))
-    return [
+    results = [
         hit
         for _, _, results in ranked_results
         for hit in sorted(results, key=lambda result: result.number or 0)
     ]
+    return results, corrections
